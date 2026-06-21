@@ -58,7 +58,7 @@
       "access": "hitl",
       "canonical_url": "https://starw1.ncuc.gov/NCUC/page/Dockets/portal.aspx",
       "datacenter_signal": "high",
-      "notes": "HITL. STARW1 ASP.NET portal + ViewFile.aspx both return 403 to automated fetch; no documented public API. Most important state body for Duke large-load / IRP dockets, but requires a human or browser-grade session. Always list as a coverage gap."
+      "notes": "HITL — VERIFIED (re-spike 2026-06-20): behind Cloudflare anti-bot (cf-mitigated: challenge, the 'Just a moment' __cf_chl JS interstitial + __cf_bm cookie) on BOTH the portal and ViewFile.aspx; honest-UA and browser-UA alike are 403'd — not a UA/session issue (unlike WebLink). robots.txt also declares content-signal directives. Only a headless browser executing the CF challenge could fetch it, which crosses the no-evasion line for a deliberate bot block — so it stays a coverage gap. Most important state body for Duke large-load / IRP dockets."
     },
     {
       "id": "raleigh-city-council",

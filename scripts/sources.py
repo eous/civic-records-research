@@ -22,6 +22,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import unicodedata
 from html.parser import HTMLParser
 from typing import Any
@@ -35,8 +36,9 @@ import urllib.request
 
 USER_AGENT = "civic-research/0.1 (public-records research)"
 HTTP_TIMEOUT = 40.0
-_MAX_PDF_PAGES = 100
-_MAX_BYTES = 64 * 1024 * 1024  # download ceiling (decompressed); gov PDFs are single-digit MB
+_MAX_PDF_PAGES = 200  # text-extraction page cap (agenda packets run long); truncation is flagged
+_MAX_BYTES = 64 * 1024 * 1024  # in-memory cap for listings/JSON via http_get/http_post
+_MAX_DOC_BYTES = 512 * 1024 * 1024  # document cap when streamed to a temp file (big agenda packets)
 _MAX_REDIRECTS = 5
 _MIN_NEEDLE_CHARS = 40  # a citable verbatim span; anything shorter can't earn VERIFIED
 _LEGISTAR_PAGE = 1000  # Legistar Web API page size; paginate so a busy window isn't truncated
@@ -127,11 +129,12 @@ def fold_for_match(s: str) -> str:
 # --------------------------------------------------------------------------- text
 
 
-def extract_pdf_pages(data: bytes) -> list[str]:
-    """Best-effort per-page text; never raises. [] on parse failure or no text layer.
-
-    Mirrors turnstone core/pdf.py (pypdfium2, <= _MAX_PDF_PAGES) so a bundle install
-    does not depend on an internal module path.
+def extract_pdf_pages(src: bytes | str) -> list[str]:
+    """Best-effort per-page text from PDF bytes OR a file path; never raises. [] on parse
+    failure or no text layer. Walks at most _MAX_PDF_PAGES and appends a truncation marker
+    when the document is longer (so a deep item being cut off is visible, not silent). A
+    path is opened lazily by pypdfium2 — memory-safe for very large packets streamed to
+    disk. Mirrors turnstone core/pdf.py.
     """
     try:
         import pypdfium2 as pdfium
@@ -139,7 +142,8 @@ def extract_pdf_pages(data: bytes) -> list[str]:
         return []
     doc = None
     try:
-        doc = pdfium.PdfDocument(data)
+        doc = pdfium.PdfDocument(src)
+        total = len(doc)
         pages: list[str] = []
         for i, page in enumerate(doc):
             if i >= _MAX_PDF_PAGES:
@@ -149,6 +153,8 @@ def extract_pdf_pages(data: bytes) -> list[str]:
             pages.append(tp.get_text_range() or "")
             tp.close()
             page.close()
+        if total > _MAX_PDF_PAGES and any(p.strip() for p in pages):
+            pages.append(f"[PDF truncated: extracted first {_MAX_PDF_PAGES} of {total} pages]")
         return pages
     except Exception:
         return []
@@ -459,45 +465,116 @@ class GuardedSession:
             return b"", f"error: {e}", 0
 
 
+def _stream_to_temp(url: str) -> tuple[str | None, str, int, str]:
+    """Stream a (possibly large) document to a temp file — memory-safe — with the same
+    guards as http_get plus the higher _MAX_DOC_BYTES ceiling and an incremental sha256.
+    Returns (path | None, content_type, status, sha256); on any failure path is None and
+    nothing is left on disk. httpx-only; fetch_and_extract falls back to http_get without it.
+    """
+    ok, why = url_is_safe(url)
+    if not ok:
+        return None, f"error: {why}", 0, ""
+    sha = hashlib.sha256()
+    try:
+        with httpx.Client(
+            follow_redirects=False, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}
+        ) as c:
+            cur = url
+            for _ in range(_MAX_REDIRECTS + 1):
+                with c.stream("GET", cur) as r:
+                    if r.is_redirect:
+                        if _read_capped(r.iter_bytes()) is None:
+                            return None, f"error: redirect body exceeds {_MAX_BYTES} bytes", 0, ""
+                        cur = str(r.url.join(r.headers.get("location", "")))
+                        ok, why = url_is_safe(cur)
+                        if not ok:
+                            return None, f"error: redirect {why}", 0, ""
+                        continue
+                    fd, path = tempfile.mkstemp(prefix="civic-doc-")
+                    total, over = 0, False
+                    try:
+                        with os.fdopen(fd, "wb") as f:
+                            for chunk in r.iter_bytes():
+                                total += len(chunk)
+                                if total > _MAX_DOC_BYTES:
+                                    over = True
+                                    break
+                                f.write(chunk)
+                                sha.update(chunk)
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                        raise
+                    if over:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                        return None, f"error: response exceeds {_MAX_DOC_BYTES} bytes", 0, ""
+                    return path, r.headers.get("content-type", ""), r.status_code, sha.hexdigest()
+            return None, "error: too many redirects", 0, ""
+    except Exception as e:  # pragma: no cover - network
+        return None, f"error: {e}", 0, ""
+
+
 def fetch_and_extract(url: str) -> dict[str, Any]:
     """Deterministic fetch + text extract with provenance. Never raises.
 
-    Returns retrieved_at, content_sha256, status, content_type, per-page text, joined
-    text, and extract_ok. A no-text-layer PDF returns extract_ok=False with a note —
-    that is a coverage gap (needs OCR), NOT a "no content" negative.
+    The document is streamed to a temp file (memory-safe up to _MAX_DOC_BYTES, so a large
+    agenda packet doesn't blow the in-memory cap) and extracted from disk; the temp file is
+    always removed. A no-text-layer PDF returns extract_ok=False with a note — a coverage
+    gap (needs OCR), NOT a "no content" negative.
     """
-    body, ctype, status = http_get(url)
     out: dict[str, Any] = {
         "url": url,
         "retrieved_at": utcnow(),
-        "status": status,
-        "content_type": ctype,
-        "bytes": len(body),
-        "content_sha256": hashlib.sha256(body).hexdigest() if body else "",
+        "status": 0,
+        "content_type": "",
+        "bytes": 0,
+        "content_sha256": "",
         "pages": [],
         "text": "",
         "extract_ok": False,
         "kind": "",
         "note": "",
     }
-    if not body or status == 0 or status >= 400:
+    if httpx is not None:
+        path, ctype, status, sha = _stream_to_temp(url)
+    else:  # pragma: no cover - httpx is an in-host dep; degraded in-memory fallback
+        body, ctype, status = http_get(url)
+        sha = hashlib.sha256(body).hexdigest() if body else ""
+        path = None
+        if body:
+            fd, path = tempfile.mkstemp(prefix="civic-doc-")
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+    out["status"], out["content_type"], out["content_sha256"] = status, ctype, sha
+    if path is None:
         out["note"] = f"fetch failed (status={status}, type={ctype})"
         return out
-    is_pdf = "pdf" in ctype.lower() or body[:5] == b"%PDF-"
-    if is_pdf:
-        out["kind"] = "pdf"
-        pages = extract_pdf_pages(body)
-        out["pages"] = pages
-        out["text"] = "\n\n".join(p for p in pages if p.strip())
-        out["extract_ok"] = bool(out["text"].strip())
-        if not out["extract_ok"]:
-            out["note"] = "no text layer (scanned?) — needs OCR; lead, not a negative"
-    else:
-        out["kind"] = "html"
-        text = extract_html_text(body)
-        out["pages"] = [text]
-        out["text"] = text
-        out["extract_ok"] = bool(text.strip())
+    try:
+        if status == 0 or status >= 400:  # error body was streamed to disk; clean it up below
+            out["note"] = f"fetch failed (status={status}, type={ctype})"
+            return out
+        out["bytes"] = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            is_pdf = "pdf" in ctype.lower() or fh.read(5) == b"%PDF-"
+        if is_pdf:
+            out["kind"] = "pdf"
+            pages = extract_pdf_pages(path)
+            out["pages"] = pages
+            out["text"] = "\n\n".join(p for p in pages if p.strip())
+            out["extract_ok"] = bool(out["text"].strip())
+            if not out["extract_ok"]:
+                out["note"] = "no text layer (scanned?) — needs OCR; lead, not a negative"
+        else:
+            out["kind"] = "html"
+            with open(path, "rb") as fh:
+                text = extract_html_text(fh.read())
+            out["pages"] = [text]
+            out["text"] = text
+            out["extract_ok"] = bool(text.strip())
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
     return out
 
 

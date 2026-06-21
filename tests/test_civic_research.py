@@ -109,6 +109,20 @@ def test_normalize_ws():
     assert sources.normalize_ws("a\n  b\t c ") == "a b c"
 
 
+def test_extract_pdf_pages_from_path(tmp_path):
+    # large-doc fix: pypdfium2 extracts from a file PATH (memory-safe), not only bytes
+    p = tmp_path / "doc.pdf"
+    p.write_bytes(build_pdf(MOTION))
+    pages = sources.extract_pdf_pages(str(p))
+    assert pages and "Fowler" in pages[0]
+
+
+def test_stream_to_temp_rejects_unsafe_url():
+    # the higher-ceiling streaming doc fetch still enforces the scheme/SSRF guard
+    path, ctype, status, sha = sources._stream_to_temp("file:///etc/hostname")
+    assert path is None and status == 0 and "scheme" in ctype and sha == ""
+
+
 # ------------------------------------------------------------------- CivicPlus adapter
 
 OC_CFG = {
