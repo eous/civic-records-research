@@ -1,0 +1,51 @@
+{
+  "_comment": "Worked-example taxonomy for the data-center topic. The model SHOULD regenerate/extend this per request (topic expansion is the model's judgment); this seed exists as a default + a regression anchor. Terms are matched case-insensitively as substrings by prescreen (high recall). 'data center' lands on the topic; the proxies are how it actually surfaces in local government.",
+  "topic": "data centers",
+  "keywords": [
+    "data center",
+    "datacenter",
+    "data centre",
+    "hyperscale",
+    "server farm",
+    "colocation",
+    "colo facility",
+    "data processing facility",
+    "artificial intelligence data center",
+    "ai data center",
+    "cryptocurrency mining",
+    "crypto mining",
+    "bitcoin mine"
+  ],
+  "proxies": [
+    "rezoning",
+    "conditional use",
+    "special use permit",
+    "zoning text amendment",
+    "moratorium",
+    "comprehensive plan amendment",
+    "economic development incentive",
+    "performance-based grant",
+    "jdig",
+    "job development investment grant",
+    "load growth",
+    "large load",
+    "large-load",
+    "integrated resource plan",
+    "substation",
+    "transmission line",
+    "water capacity",
+    "wastewater capacity",
+    "sewer capacity",
+    "heavy industrial",
+    "office-industrial"
+  ],
+  "use_classes": [
+    "data center as a land use",
+    "data processing, hosting, and related services"
+  ],
+  "false_friends": [
+    "nonprofit sales tax exemption",
+    "sales tax exemption (without a data-center subject)"
+  ],
+  "notes": "PROXIES ARE LEADS, NOT FACTS. A rezoning/moratorium/JDIG hit only matters if the primary document's own title/body ties it to a data center. The discovery spike caught NCGA HB 755 ('Nonprofit Sales Tax Exemption') surfacing under a 'data center sales tax exemption' search — confirm against the primary doc before classifying, never the search snippet."
+}

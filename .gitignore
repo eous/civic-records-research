@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# environments
+.venv/
+venv/
+*.egg-info/
+
+# prospective-monitor state files (operator-local, never source)
+*.state.json
+
+# OS / editor
+.DS_Store

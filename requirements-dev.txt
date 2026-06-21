@@ -1,0 +1,6 @@
+# Dev/test only. The bundle ships no third-party requirements — turnstone provides these
+# in-process, and the turnstone importer ignores this file. It exists for standalone
+# development and running the test suite.
+pypdfium2>=4
+httpx>=0.27
+pytest>=8

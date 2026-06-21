@@ -1,0 +1,124 @@
+{
+  "_comment": "NC source-map seed. Every canonical_url here was fetched during the discovery spike. Bodies with platform=null or access=hitl have no adapter yet: harvest returns status=skipped with the reason, and the model must surface them in the coverage manifest (absence != nothing happened). Grow this file as adapters land.",
+  "bodies": [
+    {
+      "id": "orange-county-bocc",
+      "jurisdiction": "Orange County, North Carolina",
+      "body": "Board of County Commissioners",
+      "level": "county",
+      "platform": "civicplus_agendacenter",
+      "access": "html+pdf",
+      "base_url": "https://www.orangecountync.gov",
+      "canonical_url": "https://www.orangecountync.gov/AgendaCenter/Board-of-County-Commissioners-28",
+      "datacenter_signal": "high",
+      "notes": "ADAPTER BUILT. CivicPlus AgendaCenter; date+kind+id encoded in the ViewFile URL. Granicus archive (view_id=2) is stale since 2025-07 and must NOT be used as canonical."
+    },
+    {
+      "id": "charlotte-city-council",
+      "jurisdiction": "City of Charlotte, North Carolina",
+      "body": "City Council + committees (Legistar)",
+      "level": "municipal",
+      "platform": "legistar",
+      "access": "api",
+      "client": "charlottenc",
+      "canonical_url": "https://charlottenc.legistar.com/Calendar.aspx",
+      "datacenter_signal": "medium",
+      "notes": "ADAPTER BUILT (legistar). Web API client is the legistar subdomain prefix 'charlottenc' (NOT 'charlotte' — that 500s with a config error the spike misread as a bot block). harvest returns per-event bodies (Council, Zoning, committees). HTML Calendar.aspx is the fallback if the API regresses; main charlottenc.gov CMS = 403."
+    },
+    {
+      "id": "mecklenburg-bocc",
+      "jurisdiction": "Mecklenburg County, North Carolina",
+      "body": "County bodies (Legistar)",
+      "level": "county",
+      "platform": "legistar",
+      "access": "api",
+      "client": "mecklenburg",
+      "canonical_url": "https://mecklenburg.legistar.com/Calendar.aspx",
+      "datacenter_signal": "medium",
+      "notes": "ADAPTER BUILT (legistar). Web API client 'mecklenburg'. harvest returns per-event bodies (Board of Commissioners + committees) across the jurisdiction."
+    },
+    {
+      "id": "nc-general-assembly",
+      "jurisdiction": "North Carolina (state)",
+      "body": "General Assembly",
+      "level": "state",
+      "platform": "openstates",
+      "access": "api-key",
+      "jurisdiction_query": "North Carolina",
+      "canonical_url": "https://www.ncleg.gov/",
+      "datacenter_signal": "high",
+      "notes": "ADAPTER BUILT (openstates). Requires OPENSTATES_API_KEY env (free key from openstates.org; never bundled) + a --query topic (the bill corpus is too large to fetch wholesale). jurisdiction_query='North Carolina' is the Open States jurisdiction name. verify confirms against the bill's version-PDF (primary), catching off-topic search hits like HB 755 ('Nonprofit Sales Tax Exemption', not data centers)."
+    },
+    {
+      "id": "nc-utilities-commission",
+      "jurisdiction": "North Carolina (state)",
+      "body": "Utilities Commission (NCUC)",
+      "level": "state",
+      "platform": null,
+      "access": "hitl",
+      "canonical_url": "https://starw1.ncuc.gov/NCUC/page/Dockets/portal.aspx",
+      "datacenter_signal": "high",
+      "notes": "HITL. STARW1 ASP.NET portal + ViewFile.aspx both return 403 to automated fetch; no documented public API. Most important state body for Duke large-load / IRP dockets, but requires a human or browser-grade session. Always list as a coverage gap."
+    },
+    {
+      "id": "raleigh-city-council",
+      "jurisdiction": "City of Raleigh, North Carolina",
+      "body": "City Council",
+      "level": "municipal",
+      "platform": "boarddocs",
+      "access": "boarddocs-lead",
+      "client": "raleigh",
+      "state": "nc",
+      "committee_id": "",
+      "canonical_url": "https://go.boarddocs.com/nc/raleigh/Board.nsf/Public",
+      "datacenter_signal": "medium",
+      "notes": "ADAPTER BUILT (boarddocs), but committee_id is UNFILLED — harvest will report status=error until it is set. Diligent BoardDocs is an undocumented SPA: BD-GetMeetingsList?open answers a POST of current_committee_id=<id> with a JSON meetings list (numberdate/unique/name); the slug is nc/raleigh (confirmed live). The committee_id is a per-site uppercase token obtained by inspecting the meetings-tab POST in a browser (no public BD-GetCommittees discovery endpoint), so it was NOT guessed. LEAD-SURFACE: the agenda body itself is POST-only HTML (BD-GetAgenda), not a plain GET, so the verify chain cannot span-confirm it — records land as leads (verify_status=lead), doc_url is the GET-stable goto?open&id= deep link. Portal root + deep links 403 to anonymous GET; only /files/<id>/$file/*.pdf attachments are GET-fetchable, and only after parsing the POST agenda HTML."
+    },
+    {
+      "id": "nc-eic-jdig",
+      "jurisdiction": "North Carolina (state)",
+      "body": "Economic Investment Committee / EDPNC (JDIG)",
+      "level": "state",
+      "platform": "curated",
+      "access": "html",
+      "doc_urls": [
+        {
+          "url": "https://www.commerce.nc.gov/grants-incentives/competitive-incentives/job-development-investment-grant-jdig",
+          "title": "NC Commerce — JDIG program",
+          "record_type": "program_page"
+        },
+        {
+          "url": "https://www.commerce.nc.gov/data-tools-reports/economic-development-reports",
+          "title": "NC Commerce — economic development reports",
+          "record_type": "report_index"
+        }
+      ],
+      "canonical_url": "https://www.commerce.nc.gov/grants-incentives/competitive-incentives/job-development-investment-grant-jdig",
+      "datacenter_signal": "high",
+      "notes": "ADAPTER BUILT (curated). Thin lead-surface: NC Commerce has no per-meeting/award feed, so this emits the standing JDIG/incentive pages as primary docs for the model to read for in-window data-center grants (action_type grant_awarded). NOT date-windowed at harvest — the model checks dates within. EIC meeting minutes + the specific annual JDIG award PDF are not yet curated; add their URLs to doc_urls once located."
+    },
+    {
+      "id": "person-county-bocc",
+      "jurisdiction": "Person County, North Carolina",
+      "body": "Board of Commissioners",
+      "level": "county",
+      "platform": null,
+      "access": "laserfiche",
+      "canonical_url": "https://laserfiche.personcountync.gov/WebLink/Browse.aspx?id=38335&dbid=0&repo=PersonCounty",
+      "datacenter_signal": "high",
+      "notes": "MAPPED to self-hosted Laserfiche WebLink (NOT CivicPlus/Legistar/BoardDocs — the Granicus CMS footer on the site is the website builder, not Legistar). BoCC 'Agendas & Minutes' folder id=38335. NO adapter yet — a Laserfiche WebLink adapter is the next-vendor target; until then this is a documented lead, not harvested. (.gov 403s some datacenter IPs via WAF; reachable from a normal/operator IP.) Microsoft 'Mega Park' data-center context is secondary/news, not yet corroborated on-platform."
+    },
+    {
+      "id": "chatham-county-bocc",
+      "jurisdiction": "Chatham County, North Carolina",
+      "body": "County bodies (Legistar)",
+      "level": "county",
+      "platform": "legistar",
+      "access": "api",
+      "client": "chathamnc",
+      "canonical_url": "https://chathamnc.legistar.com/Calendar.aspx",
+      "datacenter_signal": "high",
+      "notes": "ADAPTER BUILT (legistar, reused — zero new code). Web API client 'chathamnc' (verified 200 + real BoCC events) — NOT 'chathamcountync', a dead placeholder tenant that 500s with 'Invalid parameters!'. Data-center moratorium ~2026-02-11 corroborated on-platform (Special Meeting agenda). LESSON: a Legistar client must come from the official site's outbound link, never a {name}.legistar.com guess."
+    }
+  ]
+}
