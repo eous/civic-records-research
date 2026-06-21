@@ -102,11 +102,15 @@
       "jurisdiction": "Person County, North Carolina",
       "body": "Board of Commissioners",
       "level": "county",
-      "platform": null,
+      "platform": "laserfiche",
       "access": "laserfiche",
+      "base_url": "https://laserfiche.personcountync.gov",
+      "repo": "PersonCounty",
+      "dbid": 0,
+      "folder_id": 38335,
       "canonical_url": "https://laserfiche.personcountync.gov/WebLink/Browse.aspx?id=38335&dbid=0&repo=PersonCounty",
       "datacenter_signal": "high",
-      "notes": "MAPPED to self-hosted Laserfiche WebLink (NOT CivicPlus/Legistar/BoardDocs — the Granicus CMS footer on the site is the website builder, not Legistar). BoCC 'Agendas & Minutes' folder id=38335. NO adapter yet — a Laserfiche WebLink adapter is the next-vendor target; until then this is a documented lead, not harvested. (.gov 403s some datacenter IPs via WAF; reachable from a normal/operator IP.) Microsoft 'Mega Park' data-center context is secondary/news, not yet corroborated on-platform."
+      "notes": "ADAPTER BUILT (laserfiche). Self-hosted Laserfiche WebLink 11 (Angular SPA; NOT CivicPlus/Legistar/BoardDocs — the Granicus CMS footer is the website builder). The 'Agendas & Minutes' root folder id=38335 holds YEAR subfolders (2007..); harvest primes the session cookie (GET /WebLink/browse.aspx -> CookieCheck), POSTs FolderListingService.aspx/GetFolderListing2 (JSON; the non-paged GetFolderListing 500s with a winSize error), recurses ONLY the in-window year folders, and parses each document's name ('MM-DD-YYYY Agenda Packet BOC' / '... Meeting Minutes BOC') for meeting_date + record_type. doc_url is the cookie-free ElectronicFile.aspx?docid=...&dbid=...&repo=... PDF, so records are span-VERIFIABLE primaries (not BoardDocs-style leads). Agenda packets can approach the 64MB download cap (a 2026 packet was ~33.5MB); an over-cap fetch fails gracefully at verify. (.gov 403s some datacenter IPs via WAF; reachable from a normal/operator IP.) Microsoft 'Mega Park' data-center context is secondary/news, not yet corroborated on-platform."
     },
     {
       "id": "chatham-county-bocc",

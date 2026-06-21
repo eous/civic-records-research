@@ -41,6 +41,9 @@ _MAX_REDIRECTS = 5
 _MIN_NEEDLE_CHARS = 40  # a citable verbatim span; anything shorter can't earn VERIFIED
 _LEGISTAR_PAGE = 1000  # Legistar Web API page size; paginate so a busy window isn't truncated
 _LEGISTAR_MAX_SKIP = 50_000  # safety cap against an API that ignores $skip
+_LF_PAGE = 1000  # Laserfiche GetFolderListing2 page size (start/end window)
+_LF_MAX_ENTRIES = 50_000  # safety cap on a single folder's paging (runaway guard)
+_LF_MAX_YEAR_FOLDERS = 60  # at most this many year subfolders recursed into (bound the fan-out)
 
 ACTION_TYPES = (
     "hearing_scheduled",
@@ -366,6 +369,94 @@ def _urllib_post(
             return body, resp.headers.get("Content-Type", ""), int(resp.status)
     except Exception as e:  # pragma: no cover - network
         return b"", f"error: {e}", 0
+
+
+class GuardedSession:
+    """A cookie-persisting GET/POST session that keeps every fetch guard from http_get/
+    http_post (http/https only, per-hop SSRF host check, _MAX_BYTES ceiling, POST never
+    follows a redirect). Needed only by adapters whose listing call requires a session
+    cookie primed by an earlier GET (e.g. Laserfiche WebLink); the stateless module-level
+    http_get/http_post stay the default everywhere else.
+
+    httpx-only: the urllib fallback can't carry a cookie jar through the same per-hop
+    guards, so __init__ raises if httpx is absent rather than silently dropping cookies.
+    Use as a context manager so the underlying client is always closed.
+    """
+
+    def __init__(self) -> None:
+        if httpx is None:  # pragma: no cover - httpx is an in-host dep
+            raise RuntimeError("GuardedSession requires httpx (cookie-aware session fetch)")
+        # one Client => one cookie jar shared across get()/post(); follow_redirects is off so
+        # redirects are handled hop-by-hop below with the SSRF recheck (mirrors _httpx_get).
+        self._client = httpx.Client(
+            follow_redirects=False, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT}
+        )
+
+    def __enter__(self) -> GuardedSession:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):  # pragma: no cover
+            self._client.close()
+
+    def get(self, url: str, headers: dict[str, str] | None = None) -> tuple[bytes, str, int]:
+        """GET -> (body, content_type, status); cookies set by the response persist on the
+        session jar. Follows redirects hop-by-hop, re-validating each Location (the WebLink
+        session prime 302s through CookieCheck.aspx, setting the cookie on the way)."""
+        ok, why = url_is_safe(url)
+        if not ok:
+            return b"", f"error: {why}", 0
+        extra = headers or {}
+        orig_host = urlsplit(url).hostname
+        try:
+            cur = url
+            for _ in range(_MAX_REDIRECTS + 1):
+                # caller headers (if any) only while on the original host — never across a redirect
+                send = extra if urlsplit(cur).hostname == orig_host else {}
+                with self._client.stream("GET", cur, headers=send) as r:
+                    if r.is_redirect:
+                        # bounded drain (Set-Cookie is on the headers, already in the jar)
+                        if _read_capped(r.iter_bytes()) is None:
+                            return b"", f"error: redirect body exceeds {_MAX_BYTES} bytes", 0
+                        cur = str(r.url.join(r.headers.get("location", "")))
+                        ok, why = url_is_safe(cur)
+                        if not ok:
+                            return b"", f"error: redirect {why}", 0
+                        continue
+                    data = _read_capped(r.iter_bytes())
+                    if data is None:
+                        return b"", f"error: response exceeds {_MAX_BYTES} bytes", 0
+                    return data, r.headers.get("content-type", ""), r.status_code
+            return b"", "error: too many redirects", 0
+        except Exception as e:  # pragma: no cover - network
+            return b"", f"error: {e}", 0
+
+    def post_json(self, url: str, payload: dict[str, Any]) -> tuple[bytes, str, int]:
+        """POST a JSON body with the session's cookies -> (body, content_type, status).
+        Redirects are NOT followed (a POST that 30x's is treated as failure, same as
+        http_post). Used for the WebLink GetFolderListing2 calls."""
+        ok, why = url_is_safe(url)
+        if not ok:
+            return b"", f"error: {why}", 0
+        body = json.dumps(payload)
+        try:
+            with self._client.stream(
+                "POST",
+                url,
+                content=body.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            ) as r:
+                if r.is_redirect:
+                    return b"", "error: POST redirected (not followed)", 0
+                data = _read_capped(r.iter_bytes())
+                if data is None:
+                    return b"", f"error: response exceeds {_MAX_BYTES} bytes", 0
+                return data, r.headers.get("content-type", ""), r.status_code
+        except Exception as e:  # pragma: no cover - network
+            return b"", f"error: {e}", 0
 
 
 def fetch_and_extract(url: str) -> dict[str, Any]:
@@ -821,12 +912,206 @@ class BoardDocsAdapter(Adapter):
         return self.parse_meetings(meetings, cfg, since, until)
 
 
+class LaserficheWebLink(Adapter):
+    """Self-hosted Laserfiche WebLink 11 (an Angular SPA). The folder listing is a
+    JSON-RPC POST that needs a session cookie; the per-document PDF download does not, so
+    records land as span-verifiable PRIMARIES (unlike BoardDocs leads).
+
+    cfg needs `base_url` (e.g. 'https://laserfiche.personcountync.gov'), `repo` (the
+    WebLink repository name, e.g. 'PersonCounty'), and `folder_id` (the root 'Agendas &
+    Minutes' folder id, an int). `dbid` defaults to 0.
+
+    Structure (verified live, Person County): the root folder holds YEAR subfolders
+    (name '2007'..'2026', type=0/isEdoc=false). Each year folder's children are the
+    documents (isEdoc=true), named with an 'MM-DD-YYYY ...' prefix, e.g.
+    '01-20-2026 Agenda Packet BOC' / '01-20-2026 Meeting Minutes BOC'. harvest recurses
+    ONLY into the year folders whose year is in [since.year, until.year], lists their
+    docs, parses the meeting date + record_type from the name, and window-filters on the
+    parsed date (the folder year is a coarse prefilter, not the source of truth).
+    """
+
+    platform = "laserfiche"
+    _YEAR = re.compile(r"^(19|20)\d{2}$")  # a year-subfolder name, e.g. "2026"
+    _DATE = re.compile(r"(?P<m>\d{2})-(?P<d>\d{2})-(?P<y>\d{4})")  # MM-DD-YYYY name prefix
+
+    def _base(self, cfg: dict[str, Any]) -> str:
+        base = cfg.get("base_url")
+        if not base:
+            raise ValueError("laserfiche body needs a 'base_url' in the source map")
+        return str(base).rstrip("/")
+
+    def _repo(self, cfg: dict[str, Any]) -> str:
+        repo = cfg.get("repo")
+        if not repo:
+            raise ValueError("laserfiche body needs a 'repo' (WebLink repository name)")
+        return str(repo)
+
+    @staticmethod
+    def _record_type(name: str) -> str:
+        """Classify by keyword in the document name: 'Minutes' -> minutes, 'Packet' ->
+        agenda_packet (the large bundled PDF), otherwise agenda."""
+        low = name.lower()
+        if "minutes" in low:
+            return "minutes"
+        if "packet" in low:
+            return "agenda_packet"
+        return "agenda"
+
+    @classmethod
+    def _meeting_date(cls, name: str) -> dt.date | None:
+        """Parse the leading MM-DD-YYYY date out of a document name; None if absent or not
+        a real calendar date (e.g. a stray '13-99-2026')."""
+        m = cls._DATE.search(name)
+        if not m:
+            return None
+        try:
+            return dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Pull the result rows out of a GetFolderListing2 response, raising if the call
+        reported a failure (mirrors the other adapters' fail-loud-on-bad-shape stance)."""
+        data = payload.get("data")
+        if not isinstance(data, dict) or data.get("failed"):
+            raise RuntimeError("Laserfiche GetFolderListing2 reported failure or unexpected shape")
+        results = data.get("results")
+        return [r for r in results if isinstance(r, dict)] if isinstance(results, list) else []
+
+    def year_folders(
+        self, payload: dict[str, Any], since: dt.date, until: dt.date
+    ) -> list[tuple[int, int]]:
+        """From the ROOT folder listing, the (year, entryId) of each year subfolder whose
+        year is in [since.year, until.year]. type==0 and a 4-digit name identify a year
+        folder; document rows (isEdoc) are ignored here."""
+        out: list[tuple[int, int]] = []
+        for row in self._rows(payload):
+            name = str(row.get("name") or "")
+            if row.get("type") != 0 or not self._YEAR.match(name):
+                continue
+            year = int(name)
+            if since.year <= year <= until.year and row.get("entryId") is not None:
+                out.append((year, int(row["entryId"])))
+        return out
+
+    def parse_listing(
+        self,
+        payload: dict[str, Any],
+        cfg: dict[str, Any],
+        since: dt.date,
+        until: dt.date,
+    ) -> list[Record]:
+        """Parse a YEAR folder's document listing into Records. Window is enforced HERE on
+        the date parsed from the name (since <= meeting_date <= until), mirroring the other
+        adapters. doc_url is the cookie-free ElectronicFile PDF (so verify can span-confirm
+        it); url is the human-facing DocView landing page."""
+        base, repo = self._base(cfg), self._repo(cfg)
+        dbid = cfg.get("dbid", 0)
+        recs: list[Record] = []
+        seen: set[int] = set()
+        for row in self._rows(payload):
+            if not row.get("isEdoc"):
+                continue  # folders / non-document entries
+            eid = row.get("entryId")
+            name = str(row.get("name") or "")
+            d = self._meeting_date(name)
+            if eid is None or d is None:
+                continue  # no id => no citation; no parseable date => can't window
+            if not (since <= d <= until):
+                continue
+            entry_id = int(eid)
+            if entry_id in seen:
+                continue
+            seen.add(entry_id)
+            rtype = self._record_type(name)
+            recs.append(
+                Record(
+                    source_platform=self.platform,
+                    jurisdiction=cfg["jurisdiction"],
+                    body=cfg.get("body", ""),
+                    level=cfg.get("level", "county"),
+                    meeting_date=d.isoformat(),
+                    record_type=rtype,
+                    title=f"{cfg.get('body', '')} — {name}".strip(" —"),
+                    url=f"{base}/WebLink/DocView.aspx?id={entry_id}&dbid={dbid}&repo={repo}",
+                    doc_url=(
+                        f"{base}/WebLink/ElectronicFile.aspx"
+                        f"?docid={entry_id}&dbid={dbid}&repo={repo}"
+                    ),
+                    raw_id=f"laserfiche:{entry_id}",
+                    source_tier="primary",
+                )
+            )
+        return recs
+
+    def _list_folder(
+        self, sess: GuardedSession, base: str, repo: str, folder_id: int
+    ) -> dict[str, Any]:
+        """One paged GetFolderListing2 call for a folder, accumulating every page's rows
+        into a single payload. GetFolderListing2 (NOT the non-paged GetFolderListing, which
+        500s with a winSize error) is the correct endpoint; start/end is its page window."""
+        url = f"{base}/WebLink/FolderListingService.aspx/GetFolderListing2"
+        rows: list[dict[str, Any]] = []
+        total: int | None = None
+        start = 0
+        while start < _LF_MAX_ENTRIES:
+            payload = {
+                "repoName": repo,
+                "folderId": folder_id,
+                "getNewListing": True,
+                "start": start,
+                "end": start + _LF_PAGE,
+                "sortColumn": "",
+                "sortAscending": False,
+            }
+            body, ctype, status = sess.post_json(url, payload)
+            if status != 200:
+                raise RuntimeError(f"Laserfiche GetFolderListing2 status {status}: {ctype[:80]}")
+            page = json.loads(body)
+            if not isinstance(page, dict):
+                raise RuntimeError("unexpected Laserfiche response (not an object)")
+            page_rows = self._rows(page)
+            rows.extend(page_rows)
+            data = page.get("data")
+            total = data.get("totalEntries") if isinstance(data, dict) else None
+            if not page_rows or (isinstance(total, int) and len(rows) >= total):
+                break
+            start += _LF_PAGE
+        return {"data": {"results": rows, "totalEntries": total, "failed": False}}
+
+    def harvest(
+        self, cfg: dict[str, Any], since: dt.date, until: dt.date, query: str | None = None
+    ) -> list[Record]:
+        base, repo = self._base(cfg), self._repo(cfg)
+        folder_id = cfg.get("folder_id")
+        if folder_id is None:
+            raise ValueError(
+                "laserfiche body needs a 'folder_id' (root 'Agendas & Minutes' folder id)"
+            )
+        recs: list[Record] = []
+        with GuardedSession() as sess:
+            # prime the session cookie: browse.aspx 302s through CookieCheck.aspx, which is
+            # what sets WebLinkSession on the jar; the listing POST 401/empties without it.
+            _b, ctype, status = sess.get(f"{base}/WebLink/browse.aspx")
+            if status >= 400 or status == 0:
+                raise RuntimeError(
+                    f"Laserfiche session prime failed (status={status}): {ctype[:80]}"
+                )
+            root = self._list_folder(sess, base, repo, int(folder_id))
+            for _year, fid in self.year_folders(root, since, until)[:_LF_MAX_YEAR_FOLDERS]:
+                docs = self._list_folder(sess, base, repo, fid)
+                recs.extend(self.parse_listing(docs, cfg, since, until))
+        return recs
+
+
 ADAPTERS: dict[str, type[Adapter]] = {
     CivicPlusAgendaCenter.platform: CivicPlusAgendaCenter,
     LegistarAPI.platform: LegistarAPI,
     OpenStatesAPI.platform: OpenStatesAPI,
     CuratedDocs.platform: CuratedDocs,
     BoardDocsAdapter.platform: BoardDocsAdapter,
+    LaserficheWebLink.platform: LaserficheWebLink,
 }
 
 

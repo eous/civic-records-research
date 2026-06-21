@@ -520,6 +520,239 @@ def test_http_post_rejects_internal_hosts():
     assert body == b"" and status == 0 and "scheme" in ctype
 
 
+# ------------------------------------------------------------------- Laserfiche adapter
+
+# Recorded GetFolderListing2 JSON shapes (confirmed live against Person County): the root
+# folder lists YEAR subfolders (type=0, isEdoc=false); a year folder lists documents
+# (isEdoc=true, name = 'MM-DD-YYYY ...'). type for a doc is -2 live, but isEdoc is the
+# discriminator the adapter keys on.
+LF_ROOT_LISTING = {
+    "data": {
+        "results": [
+            {"name": "2025", "entryId": 39000, "type": 0, "isEdoc": False, "extension": ""},
+            {"name": "2026", "entryId": 40623, "type": 0, "isEdoc": False, "extension": ""},
+            {"name": "2027", "entryId": 41000, "type": 0, "isEdoc": False, "extension": ""},
+            # a stray non-year folder + a stray loose doc at the root are ignored
+            {"name": "Reference", "entryId": 999, "type": 0, "isEdoc": False, "extension": ""},
+            {"name": "readme.txt", "entryId": 998, "type": -2, "isEdoc": True, "extension": "txt"},
+        ],
+        "totalEntries": 5,
+        "failed": False,
+    }
+}
+LF_YEAR_2026 = {
+    "data": {
+        "results": [
+            {
+                "name": "01-20-2026 Agenda Packet BOC",
+                "entryId": 40750,
+                "type": -2,
+                "isEdoc": True,
+                "extension": "pdf",
+            },
+            {
+                "name": "01-20-2026 Meeting Minutes BOC",
+                "entryId": 40824,
+                "type": -2,
+                "isEdoc": True,
+                "extension": "pdf",
+            },
+            {
+                "name": "02-17-2026 Agenda BOC",
+                "entryId": 40814,
+                "type": -2,
+                "isEdoc": True,
+                "extension": "pdf",
+            },
+            {
+                "name": "12-15-2026 Meeting Minutes BOC",  # in the year, past the window
+                "entryId": 40999,
+                "type": -2,
+                "isEdoc": True,
+                "extension": "pdf",
+            },
+        ],
+        "totalEntries": 4,
+        "failed": False,
+    }
+}
+LF_CFG = {
+    "jurisdiction": "Person County, North Carolina",
+    "body": "Board of Commissioners",
+    "level": "county",
+    "base_url": "https://laserfiche.personcountync.gov",
+    "repo": "PersonCounty",
+    "dbid": 0,
+    "folder_id": 38335,
+}
+
+
+class _FakeLFSession:
+    """Stands in for GuardedSession: a 200 session prime + GetFolderListing2 payloads keyed
+    by the folderId in the POST body (no network)."""
+
+    def __init__(self, by_folder):
+        self.by_folder = by_folder
+        self.primed = False
+        self.posted = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def get(self, url, headers=None):
+        self.primed = True
+        return b"<html>ok</html>", "text/html", 200
+
+    def post_json(self, url, payload):
+        self.posted.append(payload)
+        listing = self.by_folder.get(
+            payload["folderId"], {"data": {"results": [], "failed": False}}
+        )
+        return json.dumps(listing).encode(), "application/json; charset=utf-8", 200
+
+
+def _patch_lf_session(monkeypatch, by_folder):
+    holder = {}
+
+    def factory():
+        holder["sess"] = _FakeLFSession(by_folder)
+        return holder["sess"]
+
+    monkeypatch.setattr(sources, "GuardedSession", factory)
+    return holder
+
+
+def test_laserfiche_parse_listing_window_and_record_type():
+    recs = sources.LaserficheWebLink().parse_listing(
+        LF_YEAR_2026, LF_CFG, dt.date(2026, 1, 1), dt.date(2026, 2, 28)
+    )
+    by_id = {r.raw_id: r for r in recs}
+    # the Dec doc is in the folder's year but past the until date -> filtered on parsed date
+    assert set(by_id) == {"laserfiche:40750", "laserfiche:40824", "laserfiche:40814"}
+    packet = by_id["laserfiche:40750"]
+    assert packet.record_type == "agenda_packet"  # "Packet" keyword
+    assert packet.meeting_date == "2026-01-20"  # MM-DD-YYYY name prefix
+    assert packet.source_tier == "primary"
+    assert by_id["laserfiche:40824"].record_type == "minutes"
+    assert by_id["laserfiche:40814"].record_type == "agenda"  # no Packet/Minutes keyword
+
+
+def test_laserfiche_doc_url_is_cookieless_pdf_endpoint():
+    # doc_url is the GET-fetchable ElectronicFile PDF (no cookie) so verify can span-confirm;
+    # url is the human DocView landing page. Both carry id/dbid/repo.
+    recs = sources.LaserficheWebLink().parse_listing(
+        LF_YEAR_2026, LF_CFG, dt.date(2026, 1, 1), dt.date(2026, 1, 31)
+    )
+    r = next(x for x in recs if x.raw_id == "laserfiche:40824")
+    assert r.doc_url == (
+        "https://laserfiche.personcountync.gov/WebLink/ElectronicFile.aspx"
+        "?docid=40824&dbid=0&repo=PersonCounty"
+    )
+    assert r.url == (
+        "https://laserfiche.personcountync.gov/WebLink/DocView.aspx"
+        "?id=40824&dbid=0&repo=PersonCounty"
+    )
+
+
+def test_laserfiche_year_folders_filters_to_window():
+    # only year subfolders whose year overlaps [since.year, until.year] are recursed into
+    yf = sources.LaserficheWebLink().year_folders(
+        LF_ROOT_LISTING, dt.date(2026, 3, 1), dt.date(2026, 9, 30)
+    )
+    assert yf == [(2026, 40623)]  # 2025 + 2027 out of range; non-year folder + loose doc ignored
+
+
+def test_laserfiche_harvest_primes_recurses_in_window_years(monkeypatch):
+    holder = _patch_lf_session(monkeypatch, {38335: LF_ROOT_LISTING, 40623: LF_YEAR_2026})
+    recs = sources.LaserficheWebLink().harvest(LF_CFG, dt.date(2026, 1, 1), dt.date(2026, 2, 28))
+    sess = holder["sess"]
+    assert sess.primed is True  # session cookie primed before the listing POSTs
+    listed = [p["folderId"] for p in sess.posted]
+    # root listed once, then ONLY the in-window 2026 year folder (not 2025/2027)
+    assert listed == [38335, 40623]
+    assert {r.raw_id for r in recs} == {
+        "laserfiche:40750",
+        "laserfiche:40824",
+        "laserfiche:40814",
+    }
+    assert all(r.source_platform == "laserfiche" and r.source_tier == "primary" for r in recs)
+
+
+def test_laserfiche_harvest_paginates_a_folder(monkeypatch):
+    # a folder whose first page fills to totalEntries spread over two pages must accumulate
+    monkeypatch.setattr(sources, "_LF_PAGE", 1)
+    page_doc = lambda eid, name: {  # noqa: E731 - tiny test row builder
+        "name": name,
+        "entryId": eid,
+        "type": -2,
+        "isEdoc": True,
+        "extension": "pdf",
+    }
+    two_doc_year = {
+        "data": {
+            "results": [
+                page_doc(50001, "03-10-2026 Meeting Minutes BOC"),
+                page_doc(50002, "03-24-2026 Agenda Packet BOC"),
+            ],
+            "totalEntries": 2,
+            "failed": False,
+        }
+    }
+
+    class _PagedSession(_FakeLFSession):
+        def post_json(self, url, payload):
+            self.posted.append(payload)
+            if payload["folderId"] == 38335:
+                return json.dumps(LF_ROOT_LISTING).encode(), "application/json", 200
+            # year folder: serve one row per page based on the start offset
+            rows = two_doc_year["data"]["results"]
+            i = payload["start"]
+            sliced = rows[i : i + 1]
+            body = {"data": {"results": sliced, "totalEntries": 2, "failed": False}}
+            return json.dumps(body).encode(), "application/json", 200
+
+    holder = {}
+    monkeypatch.setattr(
+        sources, "GuardedSession", lambda: holder.setdefault("s", _PagedSession({}))
+    )
+    recs = sources.LaserficheWebLink().harvest(LF_CFG, dt.date(2026, 3, 1), dt.date(2026, 3, 31))
+    assert {r.raw_id for r in recs} == {"laserfiche:50001", "laserfiche:50002"}  # both pages kept
+
+
+def test_laserfiche_harvest_requires_folder_id():
+    cfg = {k: v for k, v in LF_CFG.items() if k != "folder_id"}
+    with pytest.raises(ValueError):
+        sources.LaserficheWebLink().harvest(cfg, dt.date(2026, 1, 1), dt.date(2026, 2, 28))
+
+
+def test_laserfiche_harvest_raises_on_listing_error(monkeypatch):
+    class _ErrSession(_FakeLFSession):
+        def post_json(self, url, payload):
+            return b'{"Message":"err"}', "application/json", 500
+
+    monkeypatch.setattr(sources, "GuardedSession", lambda: _ErrSession({}))
+    with pytest.raises(RuntimeError):
+        sources.LaserficheWebLink().harvest(LF_CFG, dt.date(2026, 1, 1), dt.date(2026, 2, 28))
+
+
+def test_laserfiche_rows_raises_on_failed_payload():
+    # a GetFolderListing2 body with data.failed=true must raise, not silently yield nothing
+    with pytest.raises(RuntimeError):
+        sources.LaserficheWebLink._rows({"data": {"results": [], "failed": True}})
+
+
+def test_laserfiche_meeting_date_rejects_bad_date():
+    # a name without a valid MM-DD-YYYY prefix yields no date (doc is skipped, not crashed)
+    assert sources.LaserficheWebLink._meeting_date("Agenda BOC no date") is None
+    assert sources.LaserficheWebLink._meeting_date("13-99-2026 Agenda BOC") is None
+    assert sources.LaserficheWebLink._meeting_date("02-02-2026 **CANCELED** BOC") == dt.date(
+        2026, 2, 2
+    )
+
+
 # ------------------------------------------------------------------- pipeline stages
 
 PY = sys.executable
