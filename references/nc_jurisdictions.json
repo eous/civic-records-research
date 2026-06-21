@@ -1,8 +1,10 @@
 {
-  "_comment": "NC source-map seed. Every canonical_url here was fetched during the discovery spike. Bodies with platform=null or access=hitl have no adapter yet: harvest returns status=skipped with the reason, and the model must surface them in the coverage manifest (absence != nothing happened). Grow this file as adapters land.",
+  "_comment": "NC source-map seed. Every canonical_url here was fetched during the discovery spike. Bodies with platform=null or access=hitl have no adapter yet: harvest returns status=skipped with the reason, and the model must surface them in the coverage manifest (absence != nothing happened). Grow this file as adapters land. Geography for the map (scripts/map.py): every body carries state_fips (2-digit state FIPS); county/municipal bodies also carry fips (the 5-digit county FIPS the choropleth colors — a city maps to its containing county, e.g. Charlotte->Mecklenburg 37119, Raleigh->Wake 37183); statewide bodies omit fips and render in the side panel.",
   "bodies": [
     {
       "id": "orange-county-bocc",
+      "fips": "37135",
+      "state_fips": "37",
       "jurisdiction": "Orange County, North Carolina",
       "body": "Board of County Commissioners",
       "level": "county",
@@ -15,6 +17,8 @@
     },
     {
       "id": "charlotte-city-council",
+      "fips": "37119",
+      "state_fips": "37",
       "jurisdiction": "City of Charlotte, North Carolina",
       "body": "City Council + committees (Legistar)",
       "level": "municipal",
@@ -27,6 +31,8 @@
     },
     {
       "id": "mecklenburg-bocc",
+      "fips": "37119",
+      "state_fips": "37",
       "jurisdiction": "Mecklenburg County, North Carolina",
       "body": "County bodies (Legistar)",
       "level": "county",
@@ -39,6 +45,7 @@
     },
     {
       "id": "nc-general-assembly",
+      "state_fips": "37",
       "jurisdiction": "North Carolina (state)",
       "body": "General Assembly",
       "level": "state",
@@ -51,6 +58,7 @@
     },
     {
       "id": "nc-utilities-commission",
+      "state_fips": "37",
       "jurisdiction": "North Carolina (state)",
       "body": "Utilities Commission (NCUC)",
       "level": "state",
@@ -62,6 +70,8 @@
     },
     {
       "id": "raleigh-city-council",
+      "fips": "37183",
+      "state_fips": "37",
       "jurisdiction": "City of Raleigh, North Carolina",
       "body": "City Council",
       "level": "municipal",
@@ -76,6 +86,7 @@
     },
     {
       "id": "nc-eic-jdig",
+      "state_fips": "37",
       "jurisdiction": "North Carolina (state)",
       "body": "Economic Investment Committee / EDPNC (JDIG)",
       "level": "state",
@@ -99,6 +110,8 @@
     },
     {
       "id": "person-county-bocc",
+      "fips": "37145",
+      "state_fips": "37",
       "jurisdiction": "Person County, North Carolina",
       "body": "Board of Commissioners",
       "level": "county",
@@ -114,6 +127,8 @@
     },
     {
       "id": "chatham-county-bocc",
+      "fips": "37037",
+      "state_fips": "37",
       "jurisdiction": "Chatham County, North Carolina",
       "body": "County bodies (Legistar)",
       "level": "county",
