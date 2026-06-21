@@ -27,6 +27,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import pipeline  # noqa: E402, I001
 import sources  # noqa: E402
+import map as civic_map  # noqa: E402  (sibling script; aliased so it doesn't shadow builtin map)
 
 
 # --------------------------------------------------------------------- synthetic PDF
@@ -993,6 +994,382 @@ def test_dedup_state_new_seen_changed(tmp_path):
     assert out2 == []  # second run: seen, unchanged -> dropped
     out3 = _run(["dedup", "--state", state], json.dumps([{**rec, "content_sha256": "bbb"}]))
     assert len(out3) == 1  # agenda changed -> re-surfaced
+
+
+# ------------------------------------------------------------------- map (choropleth)
+
+MAP = str(SCRIPTS / "map.py")
+MAP_TODAY = dt.date(2026, 6, 21)
+
+
+def _geo() -> "civic_map.GeoIndex":
+    return civic_map.GeoIndex(civic_map._load_map(None))
+
+
+def _fake_topo() -> dict:
+    """Minimal NC-range topojson (one county + the state) so albersUsa doesn't clip it."""
+    return {
+        "type": "Topology",
+        "objects": {
+            "counties": {
+                "type": "GeometryCollection",
+                "geometries": [{"type": "Polygon", "id": "37135", "arcs": [[0]]}],
+            },
+            "states": {
+                "type": "GeometryCollection",
+                "geometries": [{"type": "Polygon", "id": "37", "arcs": [[0]]}],
+            },
+        },
+        "arcs": [[[-79.2, 36.0], [-79.2, 36.3], [-78.9, 36.3], [-78.9, 36.0], [-79.2, 36.0]]],
+    }
+
+
+def _map_args(**kw) -> argparse.Namespace:
+    base = dict(
+        coverage=None,
+        title=None,
+        mode="auto",
+        format="vega",
+        out=None,
+        map=None,
+        geo_url="http://test.local/geo.json",
+        no_cache=True,
+    )
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _fake_get(_topo: dict):
+    return lambda url, headers=None: (json.dumps(_topo).encode(), "application/json", 200)
+
+
+def test_map_county_tier_record_beats_coverage():
+    geo = _geo()
+    records = [
+        {"jurisdiction": "Orange County, North Carolina", "verify_status": "verified"},
+        {"jurisdiction": "Chatham County, North Carolina", "verify_status": "lead"},
+    ]
+    coverage = [
+        {"body_id": "orange-county-bocc", "status": "reached"},  # record (verified) wins
+        {"body_id": "person-county-bocc", "status": "reached"},  # no record -> checked-empty
+        {"body_id": "raleigh-city-council", "status": "error"},  # -> blocked (Wake 37183)
+    ]
+    res = civic_map.resolve_counties(records, coverage, geo, "retrospective", MAP_TODAY)
+    assert res["37135"]["tier"] == "verified"
+    assert res["37037"]["tier"] == "lead"
+    assert res["37145"]["tier"] == "checked-empty"
+    assert res["37183"]["tier"] == "blocked"
+    assert "37001" not in res  # untouched county -> not in table (renders not-checked)
+
+
+def test_map_county_takes_strongest_tier():
+    # Charlotte (city) + Mecklenburg (county) both map to 37119; verified must win over lead
+    geo = _geo()
+    records = [
+        {"jurisdiction": "City of Charlotte, North Carolina", "verify_status": "lead"},
+        {"jurisdiction": "Mecklenburg County, North Carolina", "verify_status": "verified"},
+    ]
+    res = civic_map.resolve_counties(records, [], geo, "retrospective", MAP_TODAY)
+    assert res["37119"]["tier"] == "verified"
+
+
+def test_map_failed_record_paints_nothing():
+    geo = _geo()
+    records = [{"jurisdiction": "Orange County, North Carolina", "verify_status": "failed"}]
+    assert civic_map.resolve_counties(records, [], geo, "retrospective", MAP_TODAY) == {}
+
+
+def test_map_statewide_panel_status():
+    geo = _geo()
+    records = [
+        {
+            "jurisdiction": "North Carolina (state)",
+            "body": "General Assembly",
+            "verify_status": "verified",
+        },
+        {
+            "jurisdiction": "North Carolina (state)",
+            "body": "Economic Investment Committee / EDPNC (JDIG)",
+            "verify_status": "lead",
+        },
+    ]
+    coverage = [{"body_id": "nc-utilities-commission", "status": "skipped"}]
+    rows = civic_map.resolve_statewide(records, coverage, geo, "retrospective", MAP_TODAY)
+    by = {r["body"]: r["tier"] for r in rows}
+    assert by["NCGA"] == "verified"
+    assert by["JDIG"] == "lead"
+    assert by["NCUC"] == "blocked"
+
+
+def test_map_mode_autodetect():
+    future = [{"jurisdiction": "x", "meeting_date": "2026-08-01"}]
+    past = [{"jurisdiction": "x", "meeting_date": "2026-01-01"}]
+    assert civic_map._detect_mode(future, MAP_TODAY, "auto") == "monitor"
+    assert civic_map._detect_mode(past, MAP_TODAY, "auto") == "retrospective"
+    assert civic_map._detect_mode(past, MAP_TODAY, "monitor") == "monitor"  # explicit wins
+
+
+def test_map_upcoming_sorted_and_soonest_per_place():
+    geo = _geo()
+    records = [
+        {
+            "jurisdiction": "Orange County, North Carolina",
+            "meeting_date": "2026-08-10",
+            "action_type": "hearing_scheduled",
+            "relevance": "unsure",
+        },
+        {
+            "jurisdiction": "Orange County, North Carolina",
+            "meeting_date": "2026-07-20",
+            "action_type": "hearing_scheduled",
+            "relevance": "unsure",
+        },
+        {
+            "jurisdiction": "City of Raleigh, North Carolina",
+            "meeting_date": "2026-07-15",
+            "action_type": "hearing_scheduled",
+            "relevance": "relevant",
+        },
+    ]
+    rows = civic_map.resolve_upcoming(records, geo, MAP_TODAY)
+    assert [r["place"] for r in rows] == [
+        "City of Raleigh, North Carolina",
+        "Orange County, North Carolina",
+    ]  # date ascending
+    assert rows[1]["date"] == "2026-07-20"  # soonest kept per (place, body)
+    assert rows[0]["relevance"] == "relevant"
+
+
+def test_map_upcoming_distinct_bodies_in_one_county_all_show():
+    # Person County's real case: 3 distinct bodies, same county, different date + relevance.
+    # The HIGH-relevance EDC (June 23) must NOT be buried behind the sooner low-relevance
+    # Board of Health (June 22) — each body is its own row, keeping its own relevance.
+    geo = _geo()
+    juris = "Person County, North Carolina"
+    records = [
+        {
+            "jurisdiction": juris,
+            "body": "Economic Development Commission",
+            "meeting_date": "2026-06-23",
+            "action_type": "hearing_scheduled",
+            "relevance": "relevant",
+        },
+        {
+            "jurisdiction": juris,
+            "body": "Board of Health",
+            "meeting_date": "2026-06-22",
+            "action_type": "hearing_scheduled",
+            "relevance": "off_topic",
+        },
+        {
+            "jurisdiction": juris,
+            "body": "Board of Adjustment",
+            "meeting_date": "2026-06-25",
+            "action_type": "hearing_scheduled",
+            "relevance": "unsure",
+        },
+    ]
+    rows = civic_map.resolve_upcoming(records, geo, MAP_TODAY)
+    assert len(rows) == 3  # distinct bodies each get a row
+    assert rows[0]["date"] == "2026-06-22"  # date-sorted
+    edc = next(r for r in rows if "Economic Development" in r["body"])
+    assert edc["relevance"] == "relevant"  # HIGH relevance preserved, not collapsed away
+    assert "Economic Development Commission" in edc["label"] and "Person County" in edc["label"]
+
+
+def test_map_upcoming_real_date_beats_and_outsorts_tbd():
+    # A scheduled meeting with no meeting_date must not displace nor outrank a real-dated
+    # one (the "(date TBD)" display sentinel must stay out of the compare/sort key).
+    geo = _geo()
+    juris = "Orange County, North Carolina"
+    same_body = [
+        {
+            "jurisdiction": juris,
+            "body": "BOCC",
+            "action_type": "hearing_scheduled",
+            "relevance": "relevant",
+        },  # no date, seen first
+        {
+            "jurisdiction": juris,
+            "body": "BOCC",
+            "meeting_date": "2026-07-20",
+            "action_type": "hearing_scheduled",
+            "relevance": "off_topic",
+        },
+    ]
+    rows = civic_map.resolve_upcoming(same_body, geo, MAP_TODAY)
+    assert len(rows) == 1
+    assert rows[0]["date"] == "2026-07-20" and rows[0]["relevance"] == "off_topic"  # real date won
+
+    mixed = [
+        {"jurisdiction": juris, "body": "Planning", "action_type": "hearing_scheduled"},  # no date
+        {
+            "jurisdiction": juris,
+            "body": "BOCC",
+            "meeting_date": "2026-07-01",
+            "action_type": "hearing_scheduled",
+        },
+    ]
+    out = civic_map.resolve_upcoming(mixed, geo, MAP_TODAY)
+    assert out[0]["date"] == "2026-07-01"  # real date sorts first
+    assert out[-1]["date"] == "" and "(date TBD)" in out[-1]["summary"]  # undated sorts last
+
+
+def test_map_coverage_unknown_status_blocked_in_both_resolvers():
+    # 'unknown' coverage status must color counties and statewide bodies identically.
+    geo = _geo()
+    res = civic_map.resolve_counties(
+        [],
+        [{"body_id": "person-county-bocc", "status": "unknown"}],
+        geo,
+        "retrospective",
+        MAP_TODAY,
+    )
+    assert res["37145"]["tier"] == "blocked"
+    rows = civic_map.resolve_statewide(
+        [],
+        [{"body_id": "nc-general-assembly", "status": "unknown"}],
+        geo,
+        "retrospective",
+        MAP_TODAY,
+    )
+    assert next(r for r in rows if r["body"] == "NCGA")["tier"] == "blocked"
+
+
+def test_map_parse_input_variants():
+    recs, cov, title, _ = civic_map._parse_input([{"jurisdiction": "x", "verify_status": "lead"}])
+    assert len(recs) == 1 and cov == [] and title == ""
+    recs, cov, title, as_of = civic_map._parse_input(
+        {
+            "verified": [{"a": 1}],
+            "leads": [{"b": 2}],
+            "coverage": [{"c": 3}],
+            "title": "T",
+            "as_of": "Z",
+        }
+    )
+    assert len(recs) == 2 and cov == [{"c": 3}] and title == "T" and as_of == "Z"
+    recs, cov, _, _ = civic_map._parse_input(
+        {"records": [{"x": 1}], "coverage": {"body_id": "b", "status": "reached"}}
+    )
+    assert len(recs) == 1 and cov == [{"body_id": "b", "status": "reached"}]
+
+
+def test_map_spec_retro_is_hconcat_with_limited_legend(monkeypatch):
+    dossier = {
+        "verified": [
+            {"jurisdiction": "Orange County, North Carolina", "verify_status": "verified"}
+        ],
+        "leads": [],
+        "coverage": [],
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dossier)))
+    payload, kind = civic_map.render(_map_args(format="vega"))
+    spec = json.loads(payload)
+    assert kind == "vega" and "hconcat" in spec and "vconcat" not in spec
+    dom = spec["hconcat"][0]["layer"][0]["encoding"]["color"]["scale"]["domain"]
+    assert "verified" in dom and "not-checked" in dom and "lead" not in dom  # only present tiers
+
+
+def test_map_spec_monitor_is_vconcat_with_table(monkeypatch):
+    dossier = {
+        "verified": [
+            {
+                "jurisdiction": "City of Raleigh, North Carolina",
+                "meeting_date": "2026-07-15",
+                "action_type": "hearing_scheduled",
+                "verify_status": "verified",
+                "relevance": "relevant",
+            }
+        ],
+        "leads": [],
+        "coverage": [],
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dossier)))
+    payload, _ = civic_map.render(_map_args(format="vega", mode="monitor"))
+    spec = json.loads(payload)
+    assert "vconcat" in spec  # map row + upcoming-meetings table
+
+
+def test_map_vega_does_not_fetch_geometry(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("--format vega must reference geometry by URL, not fetch it")
+
+    monkeypatch.setattr(sources, "http_get", boom)
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"verified": [], "leads": [], "coverage": []}))
+    )
+    payload, _ = civic_map.render(_map_args(format="vega"))
+    spec = json.loads(payload)
+    assert spec["hconcat"][0]["layer"][0]["data"]["url"] == "http://test.local/geo.json"
+
+
+def test_map_fetch_topojson_caches(monkeypatch, tmp_path):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    calls: list[str] = []
+
+    def counting_get(url, headers=None):
+        calls.append(url)
+        return json.dumps(_fake_topo()).encode(), "application/json", 200
+
+    monkeypatch.setattr(sources, "http_get", counting_get)
+    url = "http://test.local/geo.json"
+    assert civic_map.fetch_topojson(url, use_cache=True)["objects"]["counties"]
+    civic_map.fetch_topojson(url, use_cache=True)  # served from cache
+    assert len(calls) == 1
+
+
+def test_map_fetch_topojson_raises_on_failure(monkeypatch):
+    monkeypatch.setattr(sources, "http_get", lambda url, headers=None: (b"", "error", 0))
+    with pytest.raises(RuntimeError):
+        civic_map.fetch_topojson("http://test.local/x.json", use_cache=False)
+
+
+def test_map_degrades_to_spec_without_vlconvert(monkeypatch):
+    monkeypatch.setattr(civic_map, "vlc", None)
+    monkeypatch.setattr(sources, "http_get", _fake_get(_fake_topo()))
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"verified": [], "leads": [], "coverage": []}))
+    )
+    payload, kind = civic_map.render(_map_args(format="svg"))
+    assert kind == "vega"  # no renderer -> emit the spec instead of SVG
+    json.loads(payload)  # still valid JSON
+
+
+@pytest.mark.skipif(civic_map.vlc is None, reason="vl-convert-python not installed")
+def test_map_svg_render_hermetic(monkeypatch):
+    monkeypatch.setattr(sources, "http_get", _fake_get(_fake_topo()))
+    dossier = {
+        "title": "T",
+        "verified": [
+            {"jurisdiction": "Orange County, North Carolina", "verify_status": "verified"}
+        ],
+        "leads": [],
+        "coverage": [],
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dossier)))
+    payload, kind = civic_map.render(_map_args(format="svg"))
+    assert kind == "svg"
+    assert payload.lstrip().startswith("<svg") and "</svg>" in payload
+
+
+def test_map_cli_vega_smoke():
+    dossier = {
+        "verified": [
+            {"jurisdiction": "Orange County, North Carolina", "verify_status": "verified"}
+        ],
+        "leads": [],
+        "coverage": [],
+    }
+    p = subprocess.run(
+        [PY, MAP, "--format", "vega"],
+        input=json.dumps(dossier),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    spec = json.loads(p.stdout)
+    assert "$schema" in spec and "hconcat" in spec
 
 
 if __name__ == "__main__":

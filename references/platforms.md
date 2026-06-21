@@ -17,6 +17,22 @@ host already provides the deps in-process:
 Scripts under `scripts/` are on `PATH` at runtime; resources live under
 `$SKILL_RESOURCES_DIR`.
 
+### Map rendering (optional)
+The final, optional `scripts/map.py` stage renders the dossier as a county choropleth.
+- **Viz**: `vl-convert-python` (Vega-Lite → SVG, a bundled Rust renderer — no browser, no
+  GDAL) renders the map; `altair` ships alongside as the standard Vega-Lite authoring API
+  (the map emits raw Vega-Lite JSON, so it doesn't import altair yet). Both in-host for
+  turnstone, `pip install` for standalone. Without vl-convert, `map.py` emits the Vega-Lite
+  JSON spec instead of SVG (still usable in an interactive `ui://` panel). Licensing of that
+  stack is fully permissive (BSD-3 + the OFL font + MIT/ISC JS) — clean for Apache-2.0 and
+  commercial use.
+- **Geometry**: county/state boundaries are fetched (and cached under `/tmp`) from the
+  canonical us-atlas counties topojson — a versioned redistribution of the US Census
+  Bureau's **public-domain** cartographic boundaries. Never bundled: it exceeds the
+  per-file resource cap and would not scale past one state. To cover a new county/state,
+  add the body to `nc_jurisdictions.json` with its `fips`/`state_fips`; the same code
+  draws it (only the states your bodies cover are fetched).
+
 ## Per platform
 | platform | how to reach | adapter | gotchas |
 |---|---|---|---|

@@ -4,7 +4,7 @@ description: Research what local, regional, and state government bodies (city co
 when_to_use: A reporter or researcher needs a fact-checked, source-linked summary of government meeting activity (records or upcoming agendas) on a topic, where getting attribution exactly right matters more than breadth.
 license: Apache-2.0
 version: 1.0.0
-compatibility: Python 3.11+ with pypdfium2 + httpx (both in-host for turnstone). Run scripts with the host/venv interpreter.
+compatibility: Python 3.11+ with pypdfium2 + httpx (both in-host for turnstone). The optional map step renders via vl-convert-python, with altair alongside as the standard viz stack (in-host for turnstone; pip-install for standalone). Run scripts with the host/venv interpreter.
 ---
 
 # Civic records research
@@ -75,12 +75,25 @@ Scripts read/write JSON on stdin/stdout (pipe the stages together).
     records to `/tmp/records.json`, then
     `cat /tmp/records.json | pipeline.py format --coverage /tmp/coverage.json --title "..."`.
     Present the dossier verbatim; lead with the disclaimer it emits.
+11. **Map (optional)**: render a county choropleth of where activity was found, piped
+    straight from the dossier JSON —
+    `cat /tmp/records.json | pipeline.py format --json --coverage /tmp/coverage.json --title "..." | python3 "$SKILL_RESOURCES_DIR/scripts/map.py" --out /tmp/map.svg`.
+    Counties are shaded **verified** vs **lead**; statewide bodies (NCGA, NCUC, JDIG) appear
+    in a side panel; counties checked-but-empty and not-checked are distinct shades (absence
+    ≠ nothing). In monitor mode it also lists upcoming meetings with date + how relevant each
+    looks. Add `--format vega` to emit the Vega-Lite spec (for an interactive `ui://` panel)
+    instead of SVG. The map authors no facts — every color/date comes from the dossier;
+    county geometry is fetched from public-domain Census/us-atlas data and cached under `/tmp`.
 
 ## Output
 A two-tier dossier: **Verified** (citable, with quote + page + source URL + sha256),
 **Leads** (unconfirmed), and a **Coverage** manifest. Tell the user plainly what was
 unreachable (e.g. NCUC is HITL) and that VERIFIED means "the document says this," not
 that you vouch it is true — they confirm with the body before publishing.
+
+Optionally (step 11) a **color-coded county map** shows where verified vs lead activity
+clusters — and in monitor mode where upcoming meetings are, when, and how relevant they
+look. It is a visual companion to the dossier, never a substitute for the cited records.
 
 ## Prospective / monitor mode
 To track **upcoming** gatherings that plan to discuss/vote/act (not past records), run the
@@ -92,6 +105,8 @@ same pipeline with two changes:
   `pipeline.py dedup --state /path/to/monitor.state.json`. It emits only items not seen
   before, and **re-surfaces an item whose agenda changed** (its `content_sha256` differs —
   an amended agenda is itself newsworthy). Use the same `*.state.json` file each run.
+- **Map it:** pipe the monitor dossier (`format --json`) through `map.py` (step 11) for the
+  upcoming-meetings map + table; it auto-detects monitor mode from the future meeting dates.
 The skill doesn't self-schedule; the operator runs it periodically (turnstone cron / `/loop`).
 
 **Monitor limits:** change-detection needs a `content_sha256`, so **lead-only sources that

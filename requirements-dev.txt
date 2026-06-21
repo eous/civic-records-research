@@ -4,3 +4,5 @@
 pypdfium2>=4
 httpx>=0.27
 pytest>=8
+altair>=5.4  # standard Vega-Lite authoring API (map.py currently renders via vl-convert directly)
+vl-convert-python>=1.6  # Vega-Lite -> SVG renderer for the map step (scripts/map.py)
