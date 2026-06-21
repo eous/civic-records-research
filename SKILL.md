@@ -10,10 +10,10 @@ compatibility: Python 3.11+ with pypdfium2 + httpx (both in-host for turnstone).
 # Civic records research
 
 You turn a topic + place + time window into a **verifiable evidence dossier**. The
-client publishes, so accuracy outranks everything. Deterministic work is done by
-`scripts/` (on `PATH`); your job is the three things only judgment can do: **expand
-the topic, classify what a primary document says, and select the exact span that
-proves it.** Read `references/verify_rubric.md` before classifying.
+client publishes, so accuracy outranks everything. Deterministic work is done by the
+bundle's scripts; your job is the three things only judgment can do: **expand the
+topic, classify what a primary document says, and select the exact span that proves
+it.** Read `$SKILL_RESOURCES_DIR/references/verify_rubric.md` before classifying.
 
 ## Iron rules
 1. **Never author a fact or a citation.** URLs, dates, ids, vote counts come only
@@ -28,15 +28,23 @@ proves it.** Read `references/verify_rubric.md` before classifying.
 5. **Absence ≠ nothing happened.** Every body you couldn't reach goes in the
    coverage manifest.
 
+## Paths (read first)
+Your shell's working directory is **not** the bundle, and every command runs in a fresh
+shell, so **never use a bare relative path** like `references/...` — it will not resolve.
+All bundle files live under `$SKILL_RESOURCES_DIR` (set by the host). Throughout the steps:
+- **`pipeline.py <cmd>` means** `python3 "$SKILL_RESOURCES_DIR/scripts/pipeline.py" <cmd>` —
+  write it out in full on every call.
+- read a bundle file by full path, e.g. `cat "$SKILL_RESOURCES_DIR/references/verify_rubric.md"`.
+- write your own scratch files under `/tmp/` (e.g. `/tmp/taxonomy.json`).
+
 ## Workflow
-Scripts read/write JSON on stdin/stdout. Invoke `pipeline.py <cmd>` (it's on `PATH`)
-or `python "$SKILL_RESOURCES_DIR/scripts/pipeline.py" <cmd>`.
+Scripts read/write JSON on stdin/stdout (pipe the stages together).
 
 1. **Parse** the request → topic, NC scope, date window (e.g. last 30 days),
    direction (retrospective).
 2. **Expand the taxonomy** (judgment). Start from
-   `references/datacenter_taxonomy.json`; extend keywords + proxies for the specific
-   topic and save to a temp file (e.g. `/tmp/taxonomy.json`). Proxies (rezoning,
+   `$SKILL_RESOURCES_DIR/references/datacenter_taxonomy.json`; extend keywords + proxies
+   for the topic and save to `/tmp/taxonomy.json`. Proxies (rezoning,
    moratorium, JDIG, large-load docket…) are how the topic actually surfaces.
 3. **Enumerate** bodies: `pipeline.py enumerate [--level county] [--signal high]`.
    Keep every `skipped`/HITL body for the coverage manifest.
@@ -54,7 +62,7 @@ or `python "$SKILL_RESOURCES_DIR/scripts/pipeline.py" <cmd>`.
    from step 5) through `pipeline.py prescreen --taxonomy /tmp/taxonomy.json`. It
    matches on text, not titles — minutes/agenda titles are generic, so prescreening
    before fetching would wrongly drop everything. It narrows the *fetched* set.
-7. **Classify** each narrowed record (judgment, per `verify_rubric.md`): set
+7. **Classify** each narrowed record (judgment, per `$SKILL_RESOURCES_DIR/references/verify_rubric.md`): set
    `relevance`, `action_type`, `source_tier`, and copy the **exact** proving
    sentence(s) into `verbatim_excerpt`.
 8. **Verify**: `echo '<record json>' | pipeline.py verify`. It re-fetches,
@@ -63,8 +71,9 @@ or `python "$SKILL_RESOURCES_DIR/scripts/pipeline.py" <cmd>`.
    to be specific, becomes a LEAD — pick a contiguous, substantive sentence. Trust the
    verdict — `failed` means the span wasn't in the doc; drop it and re-read.
 9. **Dedup**: pipe all records through `pipeline.py dedup`.
-10. **Format**: write the collected coverage entries to a JSON array file, then
-    `cat records.json | pipeline.py format --coverage coverage.json --title "..."`.
+10. **Format**: write the collected coverage entries to `/tmp/coverage.json` and the
+    records to `/tmp/records.json`, then
+    `cat /tmp/records.json | pipeline.py format --coverage /tmp/coverage.json --title "..."`.
     Present the dossier verbatim; lead with the disclaimer it emits.
 
 ## Output
